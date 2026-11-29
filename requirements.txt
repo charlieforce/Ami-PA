@@ -10,6 +10,13 @@ google-api-python-client==2.198.0
 google-auth==2.57.1
 google-auth-oauthlib==1.4.0
 googlenewsdecoder==0.2.1
+# Pinned because googlenewsdecoder declares selectolax>=0.4.12 with no
+# upper bound, and selectolax 1.0 removed the Modest backend it imports.
+# A clean install therefore took 1.0.2 and googlenewsdecoder raised
+# ImportError at import time - verified twice in a fresh Linux venv on
+# 29 Nov. 0.4.13 is the highest version that satisfies the constraint
+# and still has Modest.
+selectolax==0.4.13
 pypdf==6.19.0
 pytz==2026.3.post1
 reportlab==5.0.1
