@@ -37,9 +37,17 @@ export default defineConfig({
         runtimeCaching: [
           {
             // fresh when there is a connection, last good copy when there isn't
+            // The array is INSIDE the function on purpose. Workbox
+            // serialises urlPattern with .toString() and injects the text
+            // into sw.js, so a closure over the OFFLINE_READS const above
+            // does not travel - the built worker shipped a bare reference
+            // to an undefined variable and threw on every API GET it
+            // reached. Keep this list in step with OFFLINE_READS by hand.
             urlPattern: ({ url, request }) =>
               request.method === 'GET' &&
-              OFFLINE_READS.some(p => url.pathname.startsWith(p)),
+              ['/api/todos/today', '/api/tasks', '/api/reminders', '/api/calendar',
+               '/api/admin/contacts', '/api/birthdays', '/api/briefings/today',
+               '/api/medical/'].some(p => url.pathname.startsWith(p)),
             handler: 'NetworkFirst',
             options: {
               cacheName: 'ami-data',
