@@ -14,7 +14,11 @@ const todayName = () => DAYS[(new Date().getDay() + 6) % 7];
 
 const S = {
   wrap: { padding: '12px', color: '#eee', maxWidth: '760px', margin: '0 auto' },
-  tabs: { display: 'flex', gap: '6px', marginBottom: '14px', overflowX: 'auto' },
+  // Six tabs do not fit across a phone. This used to be
+  // overflowX:'auto', which scrolled them - so 'Exercises',
+  // fifth of six, sat off the right edge and the exercise
+  // browser was reported missing for weeks. Wrap instead.
+  tabs: { display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '14px' },   // _AMI_TIDY_1129
   tab: (on) => ({ padding: '10px 14px', minHeight: '44px', borderRadius: '8px', border: 'none',
     background: on ? '#667eea' : '#2a2a2a', color: '#fff', fontSize: '13px',
     fontWeight: on ? 700 : 500, cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0 }),

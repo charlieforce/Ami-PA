@@ -88,28 +88,72 @@ def _norm(text):
     return re.sub(r'\s+', ' ', t.lower()).strip()
 
 
-def infer_scopes(*texts):
-    """Which controlled scope labels this opportunity's text supports.
+def country_scope(name, extra_cues=None):
+    """A scope definition for a country Charlie adds later.
 
-    Returns labels in SCOPES order, so the output is stable and comparable.
-    Returns [] when nothing matched - which is a real answer, not a failure,
-    and means a human has to look. Better an unlabelled row than a wrong one.
+    "We should make sure the feature allows me to add a new country to the
+    search for specific searches." Adding Nigeria must not need a code
+    change, so a scope is DATA: a label, a kind, and the text cues that
+    identify it. Callers pass the stored list into infer_scopes; the module
+    constants below are only the seed.
     """
+    n = (name or '').strip()
+    if not n:
+        return None
+    cues = [r"\b%s\b" % re.escape(_norm(n))]
+    # the demonym, cheaply: Kenya -> kenyan, Ghana -> ghanaian is missed, so
+    # callers can pass extra_cues for cities and adjectives that matter
+    cues.append(r"\b%sn?\b" % re.escape(_norm(n)))
+    for c in (extra_cues or []):
+        cues.append(r"\b%s\b" % re.escape(_norm(c)))
+    return {'label': "for %s" % n, 'kind': 'country', 'cues': cues,
+            'country': n}
+
+
+def _as_defs(scopes):
+    """Accept either the seed tuples or stored dicts, and normalise."""
+    if not scopes:
+        return [{'label': l, 'kind': k, 'cues': dict(_SCOPE_CUES).get(l, []),
+                 'country': l[4:] if l.startswith('for ') and k == 'country' else None}
+                for l, k in SCOPES]
+    out = []
+    for sc in scopes:
+        if isinstance(sc, dict):
+            out.append({'label': sc.get('label'), 'kind': sc.get('kind'),
+                        'cues': sc.get('cues') or [],
+                        'country': sc.get('country')})
+        else:
+            l, k = sc
+            out.append({'label': l, 'kind': k,
+                        'cues': dict(_SCOPE_CUES).get(l, []),
+                        'country': l[4:] if l.startswith('for ') and k == 'country' else None})
+    return out
+
+
+def infer_scopes(*texts, **kw):
+    """Which scope labels this opportunity's text supports.
+
+    `scopes=` passes the stored definitions, so a country Charlie added last
+    week is matched without touching this file. Omitted, the seed list is
+    used. Order follows the list given, so output is stable and comparable.
+    Returns [] when nothing matched - a real answer, not a failure, and it
+    means a human has to look. Better an unlabelled row than a wrong one.
+    """
+    defs = _as_defs(kw.get('scopes'))
     blob = _norm(' '.join(str(t or '') for t in texts))
     if not blob:
         return []
     found = set()
-    for label, cues in _SCOPE_CUES:
-        for cue in cues:
+    for d in defs:
+        for cue in (d['cues'] or []):
             if re.search(cue, blob):
-                found.add(label)
+                found.add(d['label'])
                 break
     # "for the world" and a named country are contradictory in practice: a
     # global programme that also says "Kenya" usually means Kenya is an
     # example, not the limit. Keep both - he can see the pair and judge - but
     # never let a bare mention of a country suppress the global label.
-    order = [label for label, _k in SCOPES]
-    return [l for l in order if l in found]
+    return [d['label'] for d in defs if d['label'] in found]
 
 
 def scope_kind(label):
@@ -367,12 +411,10 @@ def match(opp, profile, today=None):
     countries = [_norm(c) for c in (facts.get('countries') or [])]
     geo_hit = False
     for label in opp_scopes:
-        if label == SCOPE_SIERRA_LEONE and 'sierra leone' in countries:
-            why.append("open to Sierra Leone, where you operate")
-            score += 30
-            geo_hit = True
-        elif label == SCOPE_KENYA and 'kenya' in countries:
-            why.append("open to Kenya, where you operate")
+        # Any country he has added, not a hardcoded pair. "for Nigeria"
+        # matches the moment Nigeria is in his profile's countries.
+        if label.startswith('for ') and _norm(label[4:]) in countries:
+            why.append("open to %s, where you operate" % label[4:])
             score += 30
             geo_hit = True
         elif label in (SCOPE_AFRICA, SCOPE_WEST_AFRICA, SCOPE_EAST_AFRICA):
@@ -478,8 +520,7 @@ def match(opp, profile, today=None):
     # Geography is a filter and a bonus, never a reason on its own. If the
     # only thing we can say is "it is open to a country you work in", that is
     # true of every audience at once and tells him nothing.
-    geo_phrases = ('open to Sierra Leone', 'open to Kenya', 'open worldwide',
-                   'you work across Africa')
+    geo_phrases = ('open to ', 'open worldwide', 'you work across Africa')
     substantive = [w for w in why if not any(p in w for p in geo_phrases)
                    and not re.match(r'^\d+ days left$', w)]
     if not substantive:
@@ -651,3 +692,194 @@ def forwardable(m, today=None):
     if o.get('url'):
         bits.append(o['url'])
     return "\n".join(bits)
+
+
+# --------------------------------------------------------------------------
+# The pipeline - applied or not, and what happened
+# --------------------------------------------------------------------------
+# "Ami should know everything happening. so she can tell me some grants worth
+#  looking at and know if i applied or not and what the out come was. she
+#  should be like a true partner with grants"
+#
+# A feed tells him what exists. A partner remembers what he did about it. The
+# statuses below were derived from Charlie's real pipeline rather than
+# invented, because the test of this model is whether it can hold the
+# applications he actually has in flight - one of which is blocked on a
+# document, one deliberately skipped, and one in the third phase of a
+# multi-stage competition. A status set that cannot represent those is a
+# status set that will be fought with every week.
+
+ST_NEW = 'new'                  # found, not looked at
+ST_WATCHING = 'watching'        # interested, not started
+ST_PREPARING = 'preparing'      # working on it
+ST_SUBMITTED = 'submitted'      # in, awaiting a decision
+ST_SHORTLISTED = 'shortlisted'  # advanced; `stage` says how far
+ST_WON = 'won'
+ST_DECLINED = 'declined'
+ST_NO_RESPONSE = 'no_response'  # never heard back, and that is an answer
+ST_BLOCKED = 'blocked'          # needs something before it can move
+ST_SKIPPED = 'skipped'          # decided against, on purpose
+ST_EXPIRED = 'expired'          # deadline passed without applying
+
+OPEN_STATUSES = (ST_NEW, ST_WATCHING, ST_PREPARING, ST_SUBMITTED, ST_SHORTLISTED,
+                 ST_BLOCKED)
+CLOSED_STATUSES = (ST_WON, ST_DECLINED, ST_NO_RESPONSE, ST_SKIPPED, ST_EXPIRED)
+
+# Never raised again unasked. A skip was a decision; re-offering it is how an
+# assistant starts feeling like a nag.
+NEVER_RERAISE = (ST_SKIPPED, ST_DECLINED, ST_WON, ST_EXPIRED)
+
+STATUS_LABELS = {
+    ST_NEW: 'not looked at yet', ST_WATCHING: 'watching',
+    ST_PREPARING: 'being written', ST_SUBMITTED: 'submitted, waiting',
+    ST_SHORTLISTED: 'shortlisted', ST_WON: 'won', ST_DECLINED: 'declined',
+    ST_NO_RESPONSE: 'never heard back', ST_BLOCKED: 'blocked',
+    ST_SKIPPED: 'skipped on purpose', ST_EXPIRED: 'deadline went past',
+}
+
+# How long after an expected decision date before chasing is reasonable.
+CHASE_AFTER_DAYS = 21
+
+
+def pipeline_nudges(apps, today=None):
+    """What a partner would raise unprompted. Ordered by urgency.
+
+    Each item is {'kind', 'urgency', 'line', 'app'}. `urgency` is 1 (say it
+    now) to 3 (mention if there is room). Nothing here invents a fact: every
+    line is built from a stored field, and where a field is missing it says
+    the field is missing rather than guessing what it would have been.
+    """
+    today = today or date.today()
+    out = []
+
+    for a in (apps or []):
+        st = a.get('status')
+        name = a.get('title') or 'an application'
+        n_dead = days_left(a.get('deadline'), today)
+        n_dec = days_left(a.get('decision_due'), today)
+
+        # 1. A decision that should have arrived and did not. The most
+        #    valuable thing on this list: silence from a funder is easy to
+        #    mistake for "still waiting" for months.
+        if st in (ST_SUBMITTED, ST_SHORTLISTED) and n_dec is not None and \
+                n_dec <= -CHASE_AFTER_DAYS:
+            out.append({'kind': 'chase', 'urgency': 1, 'app': a,
+                        'line': "%s: the decision was expected %d days ago and "
+                                "nothing has come. Worth chasing them."
+                                % (name, -n_dec)})
+
+        # 2. A deadline closing while it is still only being watched.
+        elif st in (ST_NEW, ST_WATCHING) and n_dead is not None and 0 <= n_dead <= 21:
+            out.append({'kind': 'closing', 'urgency': 1 if n_dead <= 10 else 2,
+                        'app': a,
+                        'line': "%s closes in %d days and is still only at "
+                                "'%s'. Decide now or let it go deliberately."
+                                % (name, n_dead, STATUS_LABELS.get(st, st))})
+
+        # 3. Being written, with the deadline close.
+        elif st == ST_PREPARING and n_dead is not None and 0 <= n_dead <= 14:
+            out.append({'kind': 'finish', 'urgency': 1, 'app': a,
+                        'line': "%s is due in %d days and still being written."
+                                % (name, n_dead)})
+
+        # 4. Blocked, and nothing has moved it.
+        elif st == ST_BLOCKED:
+            blocker = a.get('blocked_on') or 'something unrecorded'
+            extra = ""
+            if n_dead is not None and n_dead >= 0:
+                extra = " Deadline is %d days out." % n_dead
+            out.append({'kind': 'blocked', 'urgency': 2, 'app': a,
+                        'line': "%s is still blocked on %s.%s"
+                                % (name, blocker, extra)})
+
+        # 5. A deadline that went past while it was open. Said once, plainly,
+        #    and then the row is closed - a partner notes it, does not nag.
+        if st in (ST_NEW, ST_WATCHING, ST_PREPARING) and n_dead is not None \
+                and n_dead < 0:
+            out.append({'kind': 'missed', 'urgency': 2, 'app': a,
+                        'line': "%s closed %d days ago and was never submitted. "
+                                "Marking it as gone." % (name, -n_dead)})
+
+        # 6. Obligations that came with a win. These are the easiest thing in
+        #    the world to forget and the most expensive to miss.
+        if st == ST_WON and a.get('obligations'):
+            for ob in a['obligations']:
+                od = days_left(ob.get('due'), today)
+                if od is not None and od <= 30:
+                    out.append({'kind': 'obligation',
+                                'urgency': 1 if od <= 14 else 2, 'app': a,
+                                'line': "%s: you committed to %s, due in %d days."
+                                        % (name, ob.get('what'), od)})
+
+        # 9. A decision due soon. IEEE CTU's Phase 3 result is six days out
+        #    and nothing fired for it, which is exactly the kind of thing a
+        #    partner would have in mind.
+        if st in (ST_SUBMITTED, ST_SHORTLISTED) and n_dec is not None \
+                and 0 <= n_dec <= 14:
+            stage = (" (%s)" % a['stage']) if a.get('stage') else ""
+            out.append({'kind': 'decision_soon', 'urgency': 2, 'app': a,
+                        'line': "%s%s: a decision is expected in %d days."
+                                % (name, stage, n_dec)})
+
+        # 8. Submitted with no expected decision date. Quiet but important:
+        #    without it she can NEVER tell him a decision is overdue, so the
+        #    application can sit forgotten for a year. One low line.
+        if st in (ST_SUBMITTED, ST_SHORTLISTED) and not a.get('decision_due'):
+            out.append({'kind': 'no_decision_date', 'urgency': 3, 'app': a,
+                        'line': "%s: no expected decision date recorded, so I "
+                                "cannot tell you when it is worth chasing. "
+                                "Worth finding out." % name})
+
+        # 7. Declined with no feedback is worth one line, because the useful
+        #    move is asking why before reapplying.
+        if st == ST_DECLINED and not a.get('feedback') and a.get('reapply_cycle'):
+            out.append({'kind': 'reapply', 'urgency': 3, 'app': a,
+                        'line': "%s was declined with no feedback. Before the "
+                                "%s cycle, ask them what was missing."
+                                % (name, a['reapply_cycle'])})
+
+    out.sort(key=lambda r: (r['urgency'], r['line']))
+    return out
+
+
+def pipeline_summary(apps, today=None):
+    """Counts by status, for the one-line version."""
+    today = today or date.today()
+    counts = {}
+    for a in (apps or []):
+        counts[a.get('status')] = counts.get(a.get('status'), 0) + 1
+    live = sum(counts.get(s, 0) for s in OPEN_STATUSES)
+    return {'counts': counts, 'open': live,
+            'submitted': counts.get(ST_SUBMITTED, 0) + counts.get(ST_SHORTLISTED, 0),
+            'won': counts.get(ST_WON, 0), 'declined': counts.get(ST_DECLINED, 0)}
+
+
+def suppress_ids(apps):
+    """Opportunity ids that must not be offered again as if they were new."""
+    return {a.get('opportunity_id') or a.get('id') for a in (apps or [])
+            if a.get('status') in NEVER_RERAISE}
+
+
+def pipeline_section(apps, today=None, max_lines=6):
+    """The pipeline half of the Sunday brief.
+
+    Deliberately separate from the discovery half: what he should do about
+    what he already started matters more than what is new, and burying it
+    under new listings gets it skipped.
+    """
+    today = today or date.today()
+    nudges = pipeline_nudges(apps, today)
+    s = pipeline_summary(apps, today)
+    lines = ["YOUR APPLICATIONS - %d open, %d waiting on a decision, "
+             "%d won, %d declined."
+             % (s['open'], s['submitted'], s['won'], s['declined'])]
+    if not nudges:
+        lines.append("Nothing needs chasing or finishing this week.")
+        return "\n".join(lines)
+    for n in nudges[:max_lines]:
+        lines.append("  - " + n['line'])
+    if len(nudges) > max_lines:
+        lines.append("  and %d more, less urgent." % (len(nudges) - max_lines))
+    lines.append("Say only what is actionable. Never invent a status he did "
+                 "not give you, and if a field is missing say it is missing.")
+    return "\n".join(lines)

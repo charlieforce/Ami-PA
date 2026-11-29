@@ -1143,15 +1143,13 @@ def schedule_evening_briefing():
         # (briefing no longer pasted into chat - Ami reads it from briefing_messages when he says hi)
         print(f"✅ Evening briefing: {result.get('search_count')} searches - sent to chat")
 
-def schedule_delete_old_briefings():
-    '''Delete briefings older than today at 7 AM'''
-    conn = sqlite3.connect(AMI_DB)
-    c = conn.cursor()
-    today = datetime.now().strftime('%Y-%m-%d')
-    c.execute("DELETE FROM briefings WHERE date < ?", (today,))
-    conn.commit()
-    conn.close()
-    print(f"✅ Old briefings deleted")
+# schedule_delete_old_briefings was removed on 29 November. It deleted from
+# `briefings` - a table with zero rows that nothing in this file ever writes
+# to - and it had no try/except, so a connect failure would have raised inside
+# the scheduler. The table the Briefing tab actually reads is
+# briefing_messages, and clear_old_briefings (06:45) already clears that one.
+# Third instance of the house pattern: a scheduled job that silently does
+# nothing reads as a working feature in every audit.   _AMI_TIDY_1129
 
 _ALLOWED = [o.strip() for o in os.getenv(
     "AMI_ALLOWED_ORIGINS",
@@ -1225,7 +1223,6 @@ try:
         scheduler.add_job(follow_his_travel, 'interval', minutes=60, id='tz_follow', replace_existing=True)
         scheduler.add_job(roll_birthday_reminders, CronTrigger(hour=1, minute=0, timezone=user_tz), id='roll_birthdays', replace_existing=True)
         scheduler.add_job(schedule_evening_briefing, CronTrigger(hour=21, minute=0, timezone=user_tz), id='evening_briefing', replace_existing=True)
-        scheduler.add_job(schedule_delete_old_briefings, CronTrigger(hour=7, minute=1, timezone=user_tz), id='delete_old', replace_existing=True)
         scheduler.start()
         print("✅ Briefing scheduler STARTED")
         print(f"   Morning: 7 AM {user_tz}")
@@ -16904,9 +16901,11 @@ def sunday_review():
         r = _week_review()
         if not r:
             return
-        _nudge_said('weekreview')
         db.execute("INSERT INTO conversations (user_message, ami_response) VALUES (?, ?)",
                    ("", "Di week: " + r + "."))
+        _nudge_said('weekreview')   # _AMI_TIDY_1129 - AFTER the write, so a
+        # failed insert leaves the review pending instead of silently costing
+        # him the whole week. Same shape as the close-out fix earlier today.
         print("sunday review sent")
     except Exception as e:
         print("sunday review error: " + str(e))
@@ -22882,7 +22881,15 @@ def search_news_simple():
         API_KEY = os.getenv('NEWS_API_KEY')
         
         if not API_KEY:
-            return {"status": "error", "error": "No NEWS_API_KEY"}
+            # A warning, not a stop. The news comes from fetch_google_news,
+            # which reads Google News RSS and uses no key at all - this check
+            # is a leftover from the NewsAPI era now guarding a keyless path.
+            # Because schedule_morning_briefing only proceeds on
+            # status == "success", returning an error here wrote NO briefing
+            # row at all, morning or evening: a missing variable that is used
+            # nowhere took out the entire feature. _AMI_TIDY_1129
+            print("NEWS_API_KEY not set - harmless, the news feed needs no key",
+                  flush=True)
         
         # Charlie's real interests - Sierra Leone, Kenya, Cameroon included
         try:
