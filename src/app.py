@@ -3118,6 +3118,22 @@ def route_query(query):
     query_lower = query.lower()
     engines = []
     
+    # Stargazing Engine                                            _AMI_SKY_1129
+    # Narrow on purpose. 'star' on its own would match "getting started", and
+    # this project has already had two nudges escape their gates by matching
+    # too much - the news rode on whatever he typed first, the medicine line
+    # sat in every prompt before 2pm.
+    if any(w in query_lower for w in [
+            'telescope', 'stargaz', 'star gaz', 'night sky',
+            # 'observing' was here and matched "I was observing the team in
+            # Bo". The three words above already carry the intent.
+            'go observing', 'observing session',
+            'the sky tonight', 'sky tonight', 'watch tonight', 'see tonight',
+            'eyepiece', 'constellation', 'milky way', 'jupiter', 'saturn',
+            'nebula', 'globular', 'planets tonight', 'moon phase',
+            'pleiades', 'andromeda', 'omega centauri']):
+        engines.append('sky')
+
     # Personal Facts Engine
     if any(word in query_lower for word in ['charlie', 'you', 'your', 'me', 'my', 'who are you', 'tell me about yourself']):
         engines.append('personal_facts')
@@ -3345,6 +3361,22 @@ def _execute_engines_raw(engines, query):
             'safety': ('Be clear and unhesitating about when to stop and call a professional - anything involving '
                        'mains electricity, gas, structural work, or water near wiring. Say it plainly, once, without lecturing.')
         }
+
+    # Stargazing - computed, never improvised                     _AMI_SKY_1129
+    if 'sky' in engines:
+        _sv = sky_tonight()
+        if _sv:
+            _sl = _sky_lesson(_sv)                                # _AMI_SKYTEACH_1129
+            engine_data['sky'] = {'text': _sky_text(_sv, _sl),
+                                  'verdict': _sv.get('verdict'),
+                                  'lesson': (_sl or {}).get('key'),
+                                  'count': len(_sv.get('targets') or [])}
+        else:
+            engine_data['sky'] = {'text': (
+                "TONIGHT'S SKY: the stargazing module could not run - ephem is "
+                "probably not installed on this server. Tell him the telescope "
+                "tracker is not working rather than guessing what is up "
+                "tonight.")}
 
     # Cars & Mechanics - context and stance
     if 'cars' in engines:
@@ -5946,6 +5978,10 @@ FIRST MESSAGE OF THE SESSION:
                                     engine_text += "\n    " + str(a['summary'])
                         else:
                             engine_text += "\n  " + k + ": " + str(v)[:300]
+            elif eng == 'sky':                                   # _AMI_SKY_1129
+                # Its own branch: the fallback below cuts str(data) at 400
+                # characters, which would halve a sky briefing.
+                engine_text += "\n\n" + (data.get('text') or '')
             else:
                 engine_text += f"\n{eng}: {str(data)[:400]}"
     tone_guide = ""
@@ -6270,6 +6306,12 @@ FIRST MESSAGE OF THE SESSION:
             if log_to_conversations:  # _AMI_CLOSEOUT_1129
                 db.execute("INSERT INTO conversations (user_message, ami_response) VALUES (?, ?)", (_just_what_he_typed(query), ami_response))
                 print(f"💾 Saved to memory")
+            try:                                                  # _AMI_SKYTEACH_1129
+                _lk = ((engine_data or {}).get('sky') or {}).get('lesson')
+                if _lk:
+                    _sky_lesson_taught(_lk)
+            except Exception:
+                pass
         except Exception as save_err:
             print(f"Memory save error: {save_err}")
         
@@ -38732,7 +38774,13 @@ def _lesson_from_chat(text):
     # branch below would happily store the question as a lesson.  A
     # question mark with no colon is the honest discriminator: a lesson
     # being saved has a colon or is a statement, never a question.
-    looks_like_lesson = bool(_re.search(r"lesson|wi lan|a lan|wi larn",
+    # Word boundaries are load-bearing. Without them "a lan" matches inside
+    # "a land" - and he talks about land constantly: "i bought a land in Bo",
+    # "we need a land survey", "we fence a land for the chicken farm" all
+    # matched, and with no question mark each one was SAVED AS A LESSON. Same
+    # bug shape as `all` matching inside "c-all" and answering a greeting with
+    # a settlement card.                                    _AMI_LESSONBOUND_1129
+    looks_like_lesson = bool(_re.search(r"\blesson|\bwi lan\b|\ba lan\b|\bwi larn\b",
                                         low))
     if looks_like_lesson and (_re.search(_LS_ASK, low)
                               or ((_charlie_asking(low) or low.endswith('?')) and ':' not in raw)):
@@ -41733,6 +41781,356 @@ def _pwa_catchall(_pwa_path):
     if os.path.isfile(_f):
         return send_from_directory(_PWA_DIR, _pwa_path)
     return send_from_directory(_PWA_DIR, "index.html")
+
+
+
+
+# ============================================================================
+# STARGAZING - tables, sites, and the bridge into sky.py            _AMI_SKY_1129
+# ============================================================================
+# The astronomy itself lives in sky.py, which imports nothing from here so it
+# can be tested on its own. This section is only the database and the glue.
+#
+# ephem is imported lazily, inside the functions. A module-level import would
+# mean a missing wheel on Railway takes the whole app down at import rather
+# than costing one feature - which is exactly the shape of this project's
+# NEWS_API_KEY problem, where a key that nothing uses gates the entire
+# briefing.
+
+def _sky_tables():
+    """Create the stargazing tables and seed them once. Safe to call often."""
+    try:
+        db.execute("""CREATE TABLE IF NOT EXISTS sky_sites (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            lat REAL NOT NULL,
+            lon REAL NOT NULL,
+            elevation_m REAL DEFAULT 0,
+            view_from_az REAL,
+            view_to_az REAL,
+            active INTEGER DEFAULT 1,
+            notes TEXT,
+            created_at TEXT)""")
+        # One row per measured bearing. `estimated` separates what he counted
+        # in fists from what he told me off the top of his head, so a later
+        # real measurement is a visible upgrade rather than a silent overwrite.
+        db.execute("""CREATE TABLE IF NOT EXISTS sky_horizon (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            site_id INTEGER NOT NULL,
+            az REAL NOT NULL,
+            alt REAL NOT NULL,
+            landmark TEXT,
+            estimated INTEGER DEFAULT 0)""")
+        db.execute("CREATE INDEX IF NOT EXISTS ix_sky_horizon_site "
+                   "ON sky_horizon(site_id)")
+        # magnification, exit pupil and true field are NOT columns. They are
+        # focal_length/focal, aperture/magnification and afov/magnification,
+        # computed on read in sky.py. Storing them goes stale the moment a
+        # focal length is corrected.
+        db.execute("""CREATE TABLE IF NOT EXISTS telescopes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            aperture_mm REAL NOT NULL,
+            focal_length_mm REAL NOT NULL,
+            mount TEXT,
+            diagonal TEXT,
+            active INTEGER DEFAULT 1,
+            notes TEXT)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS eyepieces (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            telescope_id INTEGER,
+            name TEXT NOT NULL,
+            focal_mm REAL NOT NULL,
+            afov_deg REAL,
+            notes TEXT)""")
+        # What she has already taught him. One row per concept, so the
+        # teaching builds instead of restarting every session. Deliberately
+        # NOT the Learning Portal's tables - that system is weekly chapters
+        # and Sunday reviews for seven concurrent goals, and stargazing is
+        # neither.
+        db.execute("""CREATE TABLE IF NOT EXISTS sky_lessons (
+            concept TEXT PRIMARY KEY,
+            taught_on TEXT)""")   # _AMI_SKYTEACH_1129
+        _sky_seed()
+    except Exception as e:
+        print("sky tables: " + repr(e), flush=True)
+
+
+def _sky_seed():
+    """First rows. Only ever inserted when the table is empty."""
+    try:
+        if not (db.query("SELECT id FROM sky_sites LIMIT 1") or []):
+            # The front balcony is where he will mostly observe. His house is
+            # behind him, so the sky from 264 round through north to 100 is
+            # masonry - that is the view arc, not a horizon altitude. Without
+            # it the module interpolated a gentle slope across 196 degrees of
+            # wall and offered nine targets behind the building he was in.
+            db.execute("""INSERT INTO sky_sites
+                (name, lat, lon, elevation_m, view_from_az, view_to_az, notes, created_at)
+                VALUES (?,?,?,?,?,?,?,datetime('now'))""",
+                ("Front balcony", 8.3600, -13.2328, 21.0, 100.0, 264.0,
+                 "Everyday sky. Measured by fists 16 Nov. House behind, so no "
+                 "northern sky from here.",))
+            sid = (db.query("SELECT id FROM sky_sites WHERE name='Front balcony'")
+                   or [{}])[0].get('id')
+            for az, alt, lm, est in ((100.0, 30.0, 'forest hill', 0),
+                                     (164.0, 20.0, 'buildings', 0),
+                                     (264.0, 0.0, 'Atlantic', 0)):
+                db.execute("""INSERT INTO sky_horizon
+                    (site_id, az, alt, landmark, estimated) VALUES (?,?,?,?,?)""",
+                    (sid, az, alt, lm, est))
+
+            db.execute("""INSERT INTO sky_sites
+                (name, lat, lon, elevation_m, view_from_az, view_to_az, notes, created_at)
+                VALUES (?,?,?,?,?,?,?,datetime('now'))""",
+                ("Back balcony", 8.3600, -13.2328, 21.0, 280.0, 80.0,
+                 "Faces north, where the front balcony cannot see. Horizon NOT "
+                 "surveyed - the 20 degrees is him saying it is like the south. "
+                 "Count fists here and replace it.",))
+            sid2 = (db.query("SELECT id FROM sky_sites WHERE name='Back balcony'")
+                    or [{}])[0].get('id')
+            db.execute("""INSERT INTO sky_horizon
+                (site_id, az, alt, landmark, estimated) VALUES (?,?,?,?,?)""",
+                (sid2, 0.0, 20.0, 'buildings', 1))
+
+            db.execute("""INSERT INTO sky_sites
+                (name, lat, lon, elevation_m, active, notes, created_at)
+                VALUES (?,?,?,?,?,?,datetime('now'))""",
+                ("River No. 2", 8.3347, -13.2044, 5.0, 0,
+                 "For nights when something good sits low in the south. Horizon "
+                 "not measured, so switched off until it is.",))
+
+        if not (db.query("SELECT id FROM telescopes LIMIT 1") or []):
+            db.execute("""INSERT INTO telescopes
+                (name, aperture_mm, focal_length_mm, mount, diagonal, notes)
+                VALUES (?,?,?,?,?,?)""",
+                ("Orion StarBlast 62", 62.0, 520.0, "photo tripod",
+                 "45 degree correct-image prism",
+                 "f/8.4. Max useful power about 124x, which is 2x the aperture.",))
+            tid = (db.query("SELECT id FROM telescopes WHERE name='Orion StarBlast 62'")
+                   or [{}])[0].get('id')
+            db.execute("""INSERT INTO eyepieces
+                (telescope_id, name, focal_mm, afov_deg, notes) VALUES (?,?,?,?,?)""",
+                (tid, "20mm Plossl", 20.0, 50.0,
+                 "26x, 2.4mm exit pupil, about 1.9 degrees true field - slightly "
+                 "tighter than the Pleiades.",))
+            db.execute("""INSERT INTO eyepieces
+                (telescope_id, name, focal_mm, afov_deg, notes) VALUES (?,?,?,?,?)""",
+                (tid, "4mm Plossl", 4.0, 50.0,
+                 "130x, past the scope's 124x ceiling, 0.48mm exit pupil and "
+                 "about 3mm eye relief. Mostly disappointing.",))
+    except Exception as e:
+        print("sky seed: " + repr(e), flush=True)
+
+
+def _sky_site(name=None):
+    """A site in the shape sky.py wants, horizon rows folded in."""
+    _sky_tables()
+    if name:
+        rows = db.query("SELECT * FROM sky_sites WHERE name = ?", (name,))
+    else:
+        rows = db.query("SELECT * FROM sky_sites WHERE COALESCE(active,1)=1 "
+                        "ORDER BY id LIMIT 1")
+    if not rows:
+        return None
+    s = dict(rows[0])
+    s['mask'] = [{'az': h['az'], 'alt': h['alt'], 'landmark': h.get('landmark'),
+                  'estimated': bool(h.get('estimated'))}
+                 for h in (db.query("SELECT * FROM sky_horizon WHERE site_id = ? "
+                                    "ORDER BY az", (s['id'],)) or [])]
+    return s
+
+
+def _sky_kit():
+    _sky_tables()
+    t = db.query("SELECT * FROM telescopes WHERE COALESCE(active,1)=1 ORDER BY id LIMIT 1")
+    if not t:
+        return None, []
+    scope = dict(t[0])
+    eps = [dict(e) for e in (db.query(
+        "SELECT * FROM eyepieces WHERE telescope_id = ? ORDER BY focal_mm DESC",
+        (scope['id'],)) or [])]
+    return scope, eps
+
+
+def sky_tonight(site_name=None, when=None):
+    """The whole verdict for one site. Returns None if ephem is not installed."""
+    try:
+        import sky as _sky
+    except Exception as e:
+        print("stargazing unavailable (ephem not installed?): " + repr(e), flush=True)
+        return None
+    site = _sky_site(site_name)
+    if not site:
+        return None
+    scope, eps = _sky_kit()
+    try:
+        return _sky.tonight(site, scope, eps, when=when)
+    except Exception as e:
+        print("sky_tonight: " + repr(e), flush=True)
+        return None
+
+
+def _sky_lessons_taught():                                        # _AMI_SKYTEACH_1129
+    try:
+        return [r['concept'] for r in
+                (db.query("SELECT concept FROM sky_lessons") or [])]
+    except Exception:
+        return []
+
+
+def _sky_lesson_taught(key):                                      # _AMI_SKYTEACH_1129
+    """Record a concept as covered.
+
+    Called AFTER the reply has been written, not when the prompt was built -
+    otherwise a failed Gemini call spends a lesson he never received. Same
+    shape as _nudge_said sitting inside the delivery block.
+    """
+    try:
+        db.execute("INSERT OR IGNORE INTO sky_lessons (concept, taught_on) "
+                   "VALUES (?, date('now'))", (key,))
+    except Exception:
+        pass
+
+
+def _sky_lesson(v):                                               # _AMI_SKYTEACH_1129
+    """Tonight's one lesson, or None when the curriculum is done."""
+    try:
+        import sky as _sky
+        return _sky.pick_lesson(v, _sky_lessons_taught())
+    except Exception:
+        return None
+
+
+def _sky_text(v, lesson=None):
+    """The verdict as the few lines Ami should speak from.
+
+    Pre-formatted on purpose. engine_data's fallback renderer truncates
+    str(data) at 400 characters, which would cut a sky briefing in half.
+    """
+    if not v:
+        return ""
+    L = ["TONIGHT'S SKY for %s, %s (all times are his local clock):"
+         % (v.get('site'), v.get('for_night_of'))]
+    d = v.get('dark') or {}
+    n, a = d.get('nautical') or {}, d.get('astronomical') or {}
+    if n.get('dusk'):
+        L.append("- Dark enough from %s, properly dark from %s."
+                 % (n['dusk'].strftime('%H:%M'),
+                    a['dusk'].strftime('%H:%M') if a.get('dusk') else 'later'))
+    m = d.get('moon') or {}
+    if m:
+        L.append("- Moon %.0f%% lit. %s" % (m.get('illumination_pct') or 0,
+                                            m.get('note') or ''))
+    w = v.get('weather') or {}
+    if w.get('ok'):
+        L.append("- Cloud averages %s%% through the dark hours, %s hour(s) under 40%%."
+                 % (w.get('mean_cloud_pct'), len(w.get('clear_hours') or [])))
+    else:
+        L.append("- No forecast available, so this is the sky only. Tell him to "
+                 "look outside before carrying the tripod down.")
+    L.append("- Verdict: %s (%s)" % (v.get('verdict'), "; ".join(v.get('why') or [])))
+
+    ts = v.get('targets') or []
+    if not ts:
+        L.append("- NOTHING clears his horizon tonight. Say that plainly. Do not "
+                 "offer a substitute target.")
+    else:
+        L.append("- What actually clears his obstructions (never say a rise time, "
+                 "these are the real windows):")
+        for r in ts[:8]:
+            L.append("    %s - %s to %s, peaks %.0f degrees up (%.1f fists), %s %.0f"
+                     "%s. %s"
+                     % (r['name'], r['from'].strftime('%H:%M'), r['to'].strftime('%H:%M'),
+                        r['peak_alt_deg'], r['peak_alt_fists'], r['compass'],
+                        r['peak_az_deg'],
+                        (" over the " + r['landmark']) if r.get('landmark') else "",
+                        r['what_you_will_see']))
+    k = v.get('kit')
+    if k and k.get('start_with'):
+        L.append("- Start with the %s at %dx.%s"
+                 % (k['start_with']['name'], k['start_with']['power'],
+                    "" if k.get('air_is_steady') else
+                    " The air is not steady tonight, so keep the power low."))
+        for wn in (k.get('warnings') or []):
+            L.append("    on the %s: %s" % (wn['name'], "; ".join(wn['why'])))
+        if k.get('gap_advice'):
+            L.append("    " + k['gap_advice'])
+    for c in (v.get('horizon_caveats') or []):
+        L.append("- " + c)
+    if v.get('season_note'):
+        L.append("- " + v['season_note'])
+    L.append("- " + (v.get('dew_shield') or ''))
+    if lesson:                                                    # _AMI_SKYTEACH_1129
+        L.append("")
+        L.append("TEACH HIM THIS, TONIGHT - he has asked to be taught and is "
+                 "starting from nothing: he has never used a telescope and "
+                 "knows no astronomy. Assume zero knowledge and never imply he "
+                 "should already know it.")
+        L.append("  Subject: %s" % lesson['title'])
+        L.append("  Cover: %s" % lesson['teach'])
+        L.append("  How: take your time. Explain it properly in a few short "
+                 "paragraphs, in your own voice, using something that is "
+                 "actually up tonight as the example. Teach ONE thing - this "
+                 "one - and do not bolt a second lesson on. Do not use a "
+                 "technical word without saying what it means the first time. "
+                 "End by giving him something to look for or try at the "
+                 "eyepiece tonight, so the idea has a thing attached to it. "
+                 "Finish his actual question first, then teach.")
+        L.append("  Never say the word astrology. This is astronomy - star "
+                 "signs are a different thing entirely and he mixes the two "
+                 "words up. Use the right one without correcting him.")
+    L.append("RULES: everything above is computed from tonight's date and his "
+             "measured horizon. Never add a target that is not listed, never "
+             "quote a rise time, and keep expectations honest - a 62mm shows "
+             "Saturn's rings as a small sharp oval, not a photograph. If the "
+             "verdict is skip, tell him so in one line rather than hunting for "
+             "something to offer.")
+    return "\n".join(L)
+
+
+@app.get("/api/sky/tonight")
+@require_password
+def sky_tonight_api():
+    """Tonight at one site. ?site=Back balcony for the other one."""
+    try:
+        v = sky_tonight(request.args.get('site'))
+        if v is None:
+            return {"status": "error",
+                    "error": "stargazing unavailable - is ephem installed?"}, 503
+        out = dict(v)
+        out['targets'] = [dict(r, **{'from': r['from'].isoformat(),
+                                     'to': r['to'].isoformat()})
+                          for r in (v.get('targets') or [])]
+        out['dark'] = {k: ({kk: (vv.isoformat() if hasattr(vv, 'isoformat') else vv)
+                            for kk, vv in (val or {}).items()}
+                           if isinstance(val, dict) else val)
+                       for k, val in (v.get('dark') or {}).items()}
+        out['weather'] = {k: val for k, val in (v.get('weather') or {}).items()
+                          if k not in ('hours', 'best_hour', 'clear_hours')}
+        return {"status": "success", "sky": out}
+    except Exception as e:
+        return {"status": "error", "error": str(e)}, 400
+
+
+@app.get("/api/sky/sites")
+@require_password
+def sky_sites_api():
+    """The sites and the kit, for a future SkyTab."""
+    try:
+        _sky_tables()
+        sites = []
+        for s in (db.query("SELECT * FROM sky_sites ORDER BY id") or []):
+            s = dict(s)
+            s['horizon'] = db.query("SELECT az, alt, landmark, estimated FROM "
+                                    "sky_horizon WHERE site_id = ? ORDER BY az",
+                                    (s['id'],)) or []
+            sites.append(s)
+        scope, eps = _sky_kit()
+        return {"status": "success", "sites": sites,
+                "telescope": scope, "eyepieces": eps}
+    except Exception as e:
+        return {"status": "error", "error": str(e)}, 400
 
 
 if __name__ == '__main__':
