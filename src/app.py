@@ -1106,16 +1106,24 @@ def send_evening_closeout():
                            (today, '\U0001F319%'))
         if already:
             return False
+        if not _nudge_due('closeout'):  # _AMI_CLOSEOUT_1129
+            # The chat already closed out his day inside a reply. Before this
+            # check the two mechanisms shared no guard and both fired on 13
+            # consecutive evenings from 8 Nov. Once a day, whichever gets there
+            # first - which is what this function's docstring always claimed.
+            return False
         note = _evening_closeout()
         if not note:
             return False
         try:
             engines = route_query("close out my day")
-            text = synthesize_response("[Close out his day warmly.]" + note, engines, {})
+            text = synthesize_response("[Close out his day warmly.]" + note, engines, {},
+                                       log_to_conversations=False)  # _AMI_CLOSEOUT_1129
         except Exception:
             text = note.split(":\n- ", 1)[-1].replace("\n- ", " ")
         db.execute("INSERT INTO conversations (user_message, ami_response) VALUES (?, ?)",
                    ("", "\U0001F319 " + str(text)[:1200]))
+        _nudge_said('closeout')  # _AMI_CLOSEOUT_1129
         print("evening close-out sent")
         return True
     except Exception as e:
@@ -5041,7 +5049,11 @@ def _ask_gemini(client, prompt=None, model=None, tries=3, **kw):
     raise last
 
 
-def synthesize_response(query, engines, engine_data):
+def synthesize_response(query, engines, engine_data, log_to_conversations=True):  # _AMI_CLOSEOUT_1129
+    # log_to_conversations=False is for callers whose 'query' is our own
+    # prompt rather than something Charlie typed. Without it the prompt
+    # lands in conversations.user_message and the chat renders it as his
+    # own message, and the caller's own row makes it the second copy.
     import google.genai as genai
     # extract_and_learn(query)  # replaced by extract_durable_facts - wrote empty rows
     # store_correction_if_found(query)  <- REMOVED 29 Oct 2026.
@@ -5136,7 +5148,7 @@ FIRST MESSAGE OF THE SESSION:
         context += "\n\n" + _plan_note
     if _many_note:
         context += "\n\n" + _many_note
-    if _hr_now() >= 18 and _nudge_due('closeout') and not _is_question:
+    if _hr_now() >= 20 and _nudge_due('closeout') and not _is_question:  # _AMI_CLOSEOUT_1129
         _co = _day_closeout()
         if _co:
             context += "\n\n" + _co
@@ -6255,8 +6267,9 @@ FIRST MESSAGE OF THE SESSION:
         
         # SAVE TO MEMORY
         try:
-            db.execute("INSERT INTO conversations (user_message, ami_response) VALUES (?, ?)", (_just_what_he_typed(query), ami_response))
-            print(f"💾 Saved to memory")
+            if log_to_conversations:  # _AMI_CLOSEOUT_1129
+                db.execute("INSERT INTO conversations (user_message, ami_response) VALUES (?, ?)", (_just_what_he_typed(query), ami_response))
+                print(f"💾 Saved to memory")
         except Exception as save_err:
             print(f"Memory save error: {save_err}")
         
