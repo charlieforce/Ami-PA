@@ -115,7 +115,11 @@ export default function BriefingTab() {
 
   const cur = list.find(b => b.type === slot);
   const morning = list.find(b => b.type === 'morning');
-  const stories = (cur && cur.stories) || null;
+  const _st = (cur && cur.stories) || null;
+  /* {} is truthy in JS: an empty stories object used to render the grouped
+     view with zero groups - a timestamp, an All chip and nothing else, and
+     the briefing text below was never reached. Treat empty as no stories. */
+  const stories = _st && Object.keys(_st).some(t => (_st[t] || []).length) ? _st : null;
   const topics = stories ? Object.keys(stories).filter(t => (stories[t] || []).length) : [];
   const total = topics.reduce((n, t) => n + stories[t].length, 0);
   const seenMorning = new Set(slot === 'evening' && morning && morning.stories
